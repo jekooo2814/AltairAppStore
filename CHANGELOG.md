@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Batch WinGet search index updates to avoid scanning the full index for every imported package.
 
 ### Fixed
+- Prefer the matching regional translation for locale tags such as `zh_TW` and `zh-Hant-TW` before falling back to the first translation of the language.
 - Skip superseded live searches before contacting providers and stop the loading indicator when returning to cached WinGet or GitHub results.
 - Reject interrupted media downloads and check icon and screenshot cache sizes off the UI thread.
 - Clear pending cancellation when a package worker disconnects and keep late progress updates from reactivating finished tasks.

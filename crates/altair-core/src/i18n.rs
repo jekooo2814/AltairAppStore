@@ -171,11 +171,30 @@ pub fn resolve_effective_locale_tag(
         if trimmed.is_empty() {
             return None;
         }
+        let normalized = trimmed.replace('_', "-");
         if let Some(exact) = available
             .iter()
             .find(|l| l.tag.eq_ignore_ascii_case(trimmed))
+            .or_else(|| {
+                available
+                    .iter()
+                    .find(|l| l.tag.eq_ignore_ascii_case(&normalized))
+            })
         {
             return Some(exact.tag.clone());
+        }
+        // A system tag can include a script or use underscores. Try the
+        // language and region before falling back to the first language match.
+        if let Ok(id) = normalized.parse::<LanguageIdentifier>()
+            && let Some(region) = id.region
+        {
+            let regional = format!("{}-{region}", id.language);
+            if let Some(locale) = available
+                .iter()
+                .find(|l| l.tag.eq_ignore_ascii_case(&regional))
+            {
+                return Some(locale.tag.clone());
+            }
         }
         let primary = trimmed.split(['-', '_']).next().unwrap_or(trimmed);
         available
@@ -306,6 +325,26 @@ mod tests {
         );
         assert_eq!(heading, "5 update(s) available");
         assert!(!heading.contains('\u{2068}'));
+    }
+
+    #[test]
+    fn regional_locale_precedes_language_only_fallback() {
+        let locales = ["zh-CN", "zh-TW", "pt-BR", "pt-PT", "zh-Hans-CN"].map(|tag| LocaleInfo {
+            tag: tag.to_string(),
+            display_name: tag.to_string(),
+            translated_keys: 1,
+            total_keys: 1,
+            coverage_percent: 100,
+            external_override: false,
+        });
+        let resolve = |preferred, os| resolve_effective_locale_tag(preferred, os, &locales);
+        assert_eq!(resolve(None, Some("zh_Hans_CN")), "zh-Hans-CN");
+        assert_eq!(resolve(None, Some("zh_TW")), "zh-TW");
+        assert_eq!(resolve(None, Some("zh-Hant-TW")), "zh-TW");
+        assert_eq!(resolve(Some(" pt_PT "), Some("zh-CN")), "pt-PT");
+        assert_eq!(resolve(Some("zh-CN"), Some("zh_TW")), "zh-CN");
+        assert_eq!(resolve(None, Some("pt-AO")), "pt-BR");
+        assert_eq!(resolve(None, Some("fr-FR")), "en-US");
     }
 
     #[test]
