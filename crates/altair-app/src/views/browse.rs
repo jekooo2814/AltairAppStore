@@ -23,15 +23,16 @@ pub fn render_browse(app_root: &AltairApp, view: Entity<AltairApp>, cx: &App) ->
     let state = &app_root.state;
     let compact = state.settings.card_density == CardDensity::Compact;
     let live_q = state.search_text.trim().to_string();
-    let has_non_search_filters = state.browse_category.is_some()
+    let has_result_filters = state.browse_category.is_some()
         || state.filter_foss
         || state.filter_portable
         || state.filter_no_admin
         || state.filter_verified
+        || state.browse_favorites_only
         || state.filter_no_telemetry
         || state.filter_self_updating
-        || state.browse_install_filter != BrowseInstallFilter::All
-        || state.browse_source.is_some();
+        || state.browse_install_filter != BrowseInstallFilter::All;
+    let has_non_search_filters = has_result_filters || state.browse_source.is_some();
     let has_active_filters = has_non_search_filters || !live_q.is_empty();
     let title = state
         .browse_category
@@ -136,6 +137,7 @@ pub fn render_browse(app_root: &AltairApp, view: Entity<AltairApp>, cx: &App) ->
             !state.syncing_index
                 && !state.searching_winget
                 && !state.searching_github
+                && !state.searching_dev_tools
                 && state.scanning_inventory,
             |this| {
                 this.child(loading_banner(
@@ -707,7 +709,32 @@ pub fn render_browse(app_root: &AltairApp, view: Entity<AltairApp>, cx: &App) ->
             ))
         });
 
-    let body = if state.browse_results.is_empty() {
+    let body = if state.browse_catalog_failed && state.browse_results.is_empty() {
+        let retry = view.clone();
+        EmptyState::new(
+            "browse-catalog-error",
+            IconName::TriangleAlert,
+            state.t("browse-catalog-error-title"),
+            state.t("browse-catalog-error-desc"),
+        )
+        .variant(EmptyStateVariant::Page)
+        .tone(EmptyStateTone::Warning)
+        .reduced_motion(state.effective_reduced_motion())
+        .action(
+            Button::new("browse-retry-catalog")
+                .outline()
+                .small()
+                .icon(IconName::RefreshCw)
+                .label(state.t("action-retry"))
+                .on_click(move |_, _, cx| {
+                    retry.update(cx, |app, cx| {
+                        app.state.refresh_browse_results();
+                        cx.notify();
+                    });
+                }),
+        )
+        .render(cx)
+    } else if state.browse_results.is_empty() {
         let v_live = view.clone();
         let v_reset = view.clone();
         let reduced_motion = state.effective_reduced_motion();
@@ -819,12 +846,13 @@ pub fn render_browse(app_root: &AltairApp, view: Entity<AltairApp>, cx: &App) ->
             )
         };
 
-        let primary_action = if has_non_search_filters
-            && !(state.syncing_index
-                || state.searching_winget
-                || state.searching_github
-                || state.searching_dev_tools)
-        {
+        let busy = state.syncing_index
+            || state.searching_winget
+            || state.searching_github
+            || state.searching_dev_tools;
+        let primary_action = if busy {
+            None
+        } else if has_non_search_filters {
             Some(
                 Button::new("browse-reset-filters")
                     .outline()
@@ -839,47 +867,60 @@ pub fn render_browse(app_root: &AltairApp, view: Entity<AltairApp>, cx: &App) ->
                     })
                     .into_any_element(),
             )
+        } else if !live_q.is_empty() {
+            Some(
+                Button::new("browse-clear-search")
+                    .outline()
+                    .small()
+                    .label(state.t("empty-clear-search-cta"))
+                    .on_click(move |_, window, cx| {
+                        v_reset.update(cx, |app, cx| reset_all_browse_filters(app, window, cx));
+                    })
+                    .into_any_element(),
+            )
         } else {
             None
         };
 
         let mut secondary_actions: Vec<AnyElement> = Vec::new();
-        if live_q.len() >= 2
-            && !(state.syncing_index
-                || state.searching_winget
-                || state.searching_github
-                || state.searching_dev_tools)
-        {
+        let can_search = live_q.len() >= 2 && !busy && !has_result_filters;
+        if can_search && state.settings.enable_winget {
             let q_wg = live_q.clone();
-            let q_gh = live_q.clone();
-            let v_gh = v_live.clone();
+            let v_wg = v_live.clone();
             secondary_actions.push(
                 Button::new("browse-live-search")
                     .outline()
                     .small()
                     .icon(IconName::Search)
-                    .loading(state.searching_winget)
                     .label(format!("Search WinGet for \"{q_wg}\""))
                     .on_click(move |_, _, cx| {
                         let q = q_wg.clone();
-                        v_live.update(cx, |app, cx| {
+                        v_wg.update(cx, |app, cx| {
+                            app.state.browse_source = Some(PackageSourceKind::Winget);
                             app.trigger_live_winget_search(&q, 0, cx);
+                            app.state.refresh_browse_results();
+                            cx.notify();
                         });
                     })
                     .into_any_element(),
             );
+        }
+        if can_search && state.settings.enable_github_releases && state.is_effective_online() {
+            let q_gh = live_q.clone();
+            let v_gh = v_live;
             secondary_actions.push(
                 Button::new("browse-live-github")
                     .outline()
                     .small()
                     .icon(IconName::Github)
-                    .loading(state.searching_github)
                     .label(format!("Search GitHub for \"{q_gh}\""))
                     .on_click(move |_, _, cx| {
                         let q = q_gh.clone();
                         v_gh.update(cx, |app, cx| {
                             app.state.browse_source = Some(PackageSourceKind::GitHub);
                             app.trigger_live_github_search(&q, 0, cx);
+                            app.state.refresh_browse_results();
+                            cx.notify();
                         });
                     })
                     .into_any_element(),
@@ -1058,15 +1099,7 @@ pub fn render_browse(app_root: &AltairApp, view: Entity<AltairApp>, cx: &App) ->
 }
 
 fn clear_browse_filters_keeping_search(app: &mut AltairApp, cx: &mut Context<AltairApp>) {
-    app.state.browse_category = None;
-    app.state.filter_foss = false;
-    app.state.filter_portable = false;
-    app.state.filter_no_admin = false;
-    app.state.filter_verified = false;
-    app.state.filter_no_telemetry = false;
-    app.state.filter_self_updating = false;
-    app.state.browse_install_filter = BrowseInstallFilter::All;
-    app.state.browse_source = None;
+    app.state.clear_browse_filters();
     app.state.refresh_browse_results();
     cx.notify();
 }
