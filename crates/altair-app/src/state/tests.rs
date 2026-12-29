@@ -474,6 +474,62 @@ fn diagnostic_summary_redacts_secrets_and_username() {
     assert!(redacted.contains("https://<redacted>@proxy.corp:8080/"));
 }
 
+#[test]
+fn live_npm_results_respect_favorite_filters_and_order() {
+    let (root, mut state) = bootstrap_isolated_state("live_favorites");
+    let package = |name: &str| {
+        npm_hit_to_catalog_app(altair_pm::NpmPackageHit {
+            name: name.into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            publisher: String::new(),
+            homepage: None,
+        })
+    };
+    state.browse_source = Some(PackageSourceKind::Npm);
+    state.live_dev_tool_results = vec![package("alpha"), package("beta"), package("gamma")];
+    let key = catalog_favorite_key(&state.live_dev_tool_results[1]);
+    state.favorite_keys.insert(key);
+    state.favorites_first = true;
+    state.refresh_browse_results();
+    let names = state
+        .browse_results
+        .iter()
+        .map(|app| app.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["beta", "alpha", "gamma"]);
+
+    state.browse_favorites_only = true;
+    state.refresh_browse_results();
+    assert_eq!(state.browse_results.len(), 1);
+    assert_eq!(state.browse_results[0].name, "beta");
+    state.favorite_keys.clear();
+    state.refresh_browse_results();
+    assert!(state.browse_results.is_empty());
+    drop(state);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn clearing_browse_filters_exits_favorites_without_changing_query_or_sort() {
+    let (root, mut state) = bootstrap_isolated_state("clear_favorites");
+    state.search_text = "vlc".into();
+    state.favorites_first = true;
+    state.browse_favorites_only = true;
+    state.favorite_keys.clear();
+    state.refresh_browse_results();
+    assert!(state.browse_results.is_empty());
+
+    state.clear_browse_filters();
+    state.refresh_browse_results();
+    assert!(!state.browse_favorites_only);
+    assert!(state.favorites_first);
+    assert_eq!(state.search_text, "vlc");
+    assert!(state.browse_results.iter().any(|app| app.slug == "vlc"));
+    drop(state);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn bootstrap_isolated_state(label: &str) -> (std::path::PathBuf, AltairState) {
     static NEXT_TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = NEXT_TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -882,4 +938,31 @@ fn altair_self_update_active_or_deferred_hides_from_updates() {
     assert_eq!(state.actionable_updates_count(), 0);
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn empty_icons_and_directories_do_not_block_refetch() {
+    let (root, state) = bootstrap_isolated_state("cache_entries");
+    let icons = root.join("sample-icons");
+    std::fs::create_dir_all(icons.join("folder.png")).unwrap();
+    std::fs::write(icons.join("empty.png"), []).unwrap();
+    std::fs::write(icons.join("existing.png"), [1; 128]).unwrap();
+    std::fs::write(icons.join("folder.png/nested"), [2; 32]).unwrap();
+    assert_eq!(crate::media::dir_size_bytes(&icons), 160);
+    assert_eq!(crate::media::dir_size_bytes(&root.join("missing")), 0);
+    let found = load_cached_icon_paths(&icons);
+    assert_eq!(found.len(), 1);
+    assert!(found.contains_key("existing"));
+    let shots = root.join("sample-shots");
+    let dir = shots.join("demo");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, size) in [("b", 4097), ("a", 4096), ("short", 4095)] {
+        std::fs::write(dir.join(name), vec![0; size]).unwrap();
+    }
+    assert_eq!(
+        load_cached_screenshots(&shots)["demo"],
+        vec![dir.join("a"), dir.join("b")]
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(root);
 }
